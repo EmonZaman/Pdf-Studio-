@@ -18,6 +18,7 @@ import { LivePreviewPane } from "@/components/preview/LivePreviewPane";
 import { BatchExportModal } from "@/components/batch/BatchExportModal";
 import { TemplateManagerModal } from "@/components/templates/TemplateManagerModal";
 import { PdfImportModal } from "@/components/import/PdfImportModal";
+import { PdfCompressorPane } from "@/components/compress/PdfCompressorPane";
 import { PanelRightOpen, Eye } from "lucide-react";
 
 export default function StudioPage() {
@@ -622,6 +623,19 @@ export default function StudioPage() {
           onOpen={handleOpenStatement}
           onRename={handleRenameStatement}
           onDelete={handleDeleteStatement}
+        />
+      )}
+
+      {/* VIEW MODE 5: SMART PDF COMPRESSOR */}
+      {activeView === "compress" && (
+        <PdfCompressorPane
+          onLoadCurrentStatementPdf={async () => {
+            const bytes = await generatePdf(template, data);
+            return {
+              name: `${template.name.toLowerCase().replace(/[^a-z0-9]/g, "-")}.pdf`,
+              bytes,
+            };
+          }}
         />
       )}
 

@@ -15,14 +15,16 @@ import {
   Upload,
   History,
   LogOut,
+  Minimize2,
 } from "lucide-react";
 
-export type ViewMode = "editor" | "form" | "preview" | "history";
+export type ViewMode = "editor" | "form" | "preview" | "history" | "compress";
 
 const MODES: { id: ViewMode; label: string; icon: React.ElementType }[] = [
   { id: "form", label: "Edit & Preview", icon: Sliders },
   { id: "editor", label: "Layout", icon: Layers },
   { id: "preview", label: "Full PDF", icon: Eye },
+  { id: "compress", label: "Compress PDF", icon: Minimize2 },
   { id: "history", label: "History", icon: History },
 ];
 
