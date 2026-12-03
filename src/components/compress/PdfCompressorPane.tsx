@@ -40,6 +40,7 @@ export const PdfCompressorPane: React.FC<PdfCompressorPaneProps> = ({
 
   const [preset, setPreset] = useState<CompressionPreset>("recommended");
   const [neededSizeMb, setNeededSizeMb] = useState<string>("");
+  const [enhanceDocumentClarity, setEnhanceDocumentClarity] = useState<boolean>(true);
 
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [isCompressing, setIsCompressing] = useState(false);
@@ -125,6 +126,7 @@ export const PdfCompressorPane: React.FC<PdfCompressorPaneProps> = ({
       const compressed = await compressPdf(originalBytes, {
         targetBytes,
         preset,
+        enhanceDocumentClarity,
         onProgress: (pct, stage) => {
           setProgressPct(pct);
           setProgressStage(stage);
@@ -393,6 +395,24 @@ export const PdfCompressorPane: React.FC<PdfCompressorPaneProps> = ({
                     </button>
                   ))}
                 </div>
+
+                {/* Scanned Document Clarity Toggle */}
+                <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-neutral-50 border border-neutral-200 cursor-pointer hover:bg-neutral-100/80 transition-colors">
+                  <input
+                    type="checkbox"
+                    checked={enhanceDocumentClarity}
+                    onChange={(e) => setEnhanceDocumentClarity(e.target.checked)}
+                    className="mt-0.5 rounded border-neutral-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-bold text-neutral-800 leading-tight">
+                      Clean Scanner Shadows &amp; Sharpen Text (Recommended)
+                    </div>
+                    <div className="text-[10px] text-neutral-500 leading-snug mt-0.5">
+                      Removes grey scanner background noise while preserving stamps &amp; logos, keeping text crisp at 140–150 DPI even at tight MB targets.
+                    </div>
+                  </div>
+                </label>
 
                 {/* Compress Button */}
                 <button
