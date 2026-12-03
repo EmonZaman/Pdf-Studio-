@@ -697,51 +697,60 @@ async function runHybridMrcAndBudgetSolver(
     effectiveRasterBudget: number,
     tightnessLevel: number,
     progressStart: number,
-    progressEnd: number
+    progressEnd: number,
+    forcedMinDpi?: number,
+    qualityBoostMode?: boolean
   ) => {
     const avgRasterBudget = Math.max(6 * 1024, effectiveRasterBudget / rasterPageCount);
-    // Activate 2-Layer MRC when enhancement is ON and budget is tight (< 62 KB/raster page)
-    const useMrcForScanned = enhanceDocumentClarity && avgRasterBudget < 62 * 1024;
+    // Activate 2-Layer MRC when enhancement is ON and budget is tight (< 70 KB/raster page)
+    const useMrcForScanned = enhanceDocumentClarity && avgRasterBudget < 70 * 1024;
 
-    // Choose optimal DPI ladder (with lower floors available on tightnessLevel > 0 so we ALWAYS hit <= targetBytes!)
-    const dpiCandidates =
+    // Choose optimal DPI ladder (high ceiling up to 210 DPI for razor-sharp MRC text when budget allows!)
+    let dpiCandidates =
       tightnessLevel === 0
         ? useMrcForScanned
-          ? [175, 160, 145, 130, 115, 100]
-          : [165, 150, 135, 120, 105, 92, 82, 72]
+          ? [210, 190, 175, 160, 145, 130, 115, 100]
+          : [180, 160, 145, 130, 115, 100, 88, 76]
         : tightnessLevel === 1
           ? useMrcForScanned
-            ? [145, 130, 115, 100, 88]
-            : [115, 100, 90, 80, 72, 64]
+            ? [160, 145, 130, 115, 100, 88]
+            : [120, 105, 92, 82, 72, 64]
           : [96, 84, 72, 64, 56];
 
-    // Pick up to 5 evenly-spaced RASTER sample pages for calibration
+    if (forcedMinDpi) {
+      dpiCandidates = dpiCandidates.filter((d) => d >= forcedMinDpi);
+      if (dpiCandidates.length === 0) dpiCandidates = [forcedMinDpi];
+    }
+
+    // Pick up to 8 evenly-spaced RASTER sample pages so 1 rich-color outlier page never skews the whole doc!
     const rasterIndices: number[] = [];
     for (let p = 1; p <= totalPages; p++) {
       if (!vectorPageSet.has(p)) rasterIndices.push(p);
     }
     const samplePages: number[] = [];
-    const sampleCount = Math.min(5, rasterIndices.length);
+    const sampleCount = Math.min(8, rasterIndices.length);
     for (let i = 0; i < sampleCount; i++) {
       const idx = Math.round((i * (rasterIndices.length - 1)) / Math.max(1, sampleCount - 1));
       samplePages.push(rasterIndices[idx]);
     }
 
     let chosenDpi = dpiCandidates[dpiCandidates.length - 1];
-    let chosenQuality = 0.52;
+    let chosenQuality = 0.58;
 
     onProgress?.(
       progressStart,
-      tightnessLevel === 0
-        ? `Calibrating optimal ${useMrcForScanned ? "MRC High-DPI" : "High-DPI"} profile on ${samplePages.length} sample pages…`
-        : `Refining compression budget to strictly fit ≤ ${(targetBytes / (1024 * 1024)).toFixed(2)} MB…`
+      qualityBoostMode
+        ? `Boosting resolution to maximize quality right up to ≤ ${(targetBytes / (1024 * 1024)).toFixed(2)} MB…`
+        : tightnessLevel === 0
+          ? `Calibrating optimal ${useMrcForScanned ? "MRC High-DPI" : "High-DPI"} profile on ${samplePages.length} sample pages…`
+          : `Refining compression budget to strictly fit ≤ ${(targetBytes / (1024 * 1024)).toFixed(2)} MB…`
     );
 
-    if (useMrcForScanned) {
-      // Calibrate MRC DPI on sample pages by measuring real Flate + BG JPEG byte size!
-      const bgScale = tightnessLevel === 0 ? 0.40 : 0.34;
-      const bgQ = tightnessLevel === 0 ? 0.56 : 0.42;
+    const bgScale = qualityBoostMode ? 0.54 : tightnessLevel === 0 ? 0.46 : tightnessLevel === 1 ? 0.35 : 0.28;
+    const bgQuality = qualityBoostMode ? 0.72 : tightnessLevel === 0 ? 0.62 : tightnessLevel === 1 ? 0.42 : 0.28;
 
+    if (useMrcForScanned) {
+      // Calibrate MRC DPI on sample pages by measuring real Flate + BG JPEG byte size
       for (const dpi of dpiCandidates) {
         let sumBytes = 0;
         let measured = 0;
@@ -755,10 +764,11 @@ async function runHybridMrcAndBudgetSolver(
 
           if (model.kind === "rich_color" && tightnessLevel === 0) {
             cleanCanvasShadowsInPlace(r.ctx, r.canvas.width, r.canvas.height, model);
-            const jpg = await canvasToJpegBytes(r.canvas, 0.45);
-            sumBytes += jpg ? jpg.byteLength : 0;
+            const jpg = await canvasToJpegBytes(r.canvas, 0.50);
+            // Cap rich_color contribution to the same allowance the real encoder enforces, so 1 photo page never drops DPI for 90 text pages!
+            sumBytes += Math.min(jpg ? jpg.byteLength : 0, avgRasterBudget * 1.45);
           } else {
-            const mrc = await buildMrcLayers(r.canvas, model, bgScale, bgQ);
+            const mrc = await buildMrcLayers(r.canvas, model, bgScale, bgQuality);
             const maskStream = probeDoc.context.flateStream(mrc.maskPacked);
             const maskLen = maskStream.getContentsSize();
             sumBytes += maskLen + (mrc.bgJpegBytes ? mrc.bgJpegBytes.byteLength : 0);
@@ -767,9 +777,9 @@ async function runHybridMrcAndBudgetSolver(
         }
 
         const avgSampleBytes = sumBytes / Math.max(1, measured);
-        if (avgSampleBytes <= avgRasterBudget * 1.02 || dpi === dpiCandidates[dpiCandidates.length - 1]) {
+        if (avgSampleBytes <= avgRasterBudget * 1.04 || dpi === dpiCandidates[dpiCandidates.length - 1]) {
           chosenDpi = dpi;
-          chosenQuality = bgQ;
+          chosenQuality = bgQuality;
           break;
         }
       }
@@ -830,9 +840,6 @@ async function runHybridMrcAndBudgetSolver(
     let vectorPagesPreserved = 0;
     let mrcPagesEncoded = 0;
     let qualitySum = 0;
-
-    const bgScale = tightnessLevel === 0 ? 0.40 : tightnessLevel === 1 ? 0.34 : 0.28;
-    const bgQuality = tightnessLevel === 0 ? 0.56 : tightnessLevel === 1 ? 0.40 : 0.28;
 
     for (let p = 1; p <= totalPages; p++) {
       const pct = progressStart + Math.round((p / totalPages) * (progressEnd - progressStart));
@@ -1020,14 +1027,36 @@ async function runHybridMrcAndBudgetSolver(
   };
 
   try {
-    // Pass 1: Aim at 95% of targetBytes so we land right below Needed Size with maximum quality
-    let currentBudget = Math.max(rasterPageCount * 7 * 1024, Math.floor(targetBytes * 0.95) - pdfOverheadBytes);
-    let result = await executePass(currentBudget, 0, 40, 86);
+    // Pass 1: Aim at 96% of targetBytes so we land right below Needed Size with maximum quality
+    let currentBudget = Math.max(rasterPageCount * 7 * 1024, Math.floor(targetBytes * 0.96) - pdfOverheadBytes);
+    let result = await executePass(currentBudget, 0, 40, 82);
+
+    // QUALITY-BOOST PASS ON SIGNIFICANT UNDERSHOOT:
+    // If Pass 1 landed well below target (e.g. 2.2 MB when user wanted 4.0 MB) and DPI has headroom,
+    // boost DPI & background quality to fill up to ~90–96% of targetBytes for maximum sharpness!
+    if (result.bytes.byteLength < targetBytes * 0.78 && result.dpi < 205) {
+      const headroomScale = Math.min(1.65, Math.sqrt((targetBytes * 0.94) / Math.max(1, result.bytes.byteLength)));
+      const boostedDpi = Math.min(210, Math.max(result.dpi + 20, Math.round(result.dpi * headroomScale)));
+      const boostedBudget = Math.floor(currentBudget * 1.12);
+      const boosted = await executePass(boostedBudget, 0, 82, 95, boostedDpi, true);
+
+      // Keep the higher-quality boosted result as long as it strictly fits <= targetBytes!
+      if (boosted.bytes.byteLength <= targetBytes && boosted.bytes.byteLength > result.bytes.byteLength) {
+        result = boosted;
+      } else if (boosted.bytes.byteLength > targetBytes) {
+        // If boosted slightly overshot, split the difference once so we land right under targetBytes (e.g. 3.7–3.95 MB)
+        const midDpi = Math.round((result.dpi + boostedDpi) / 2);
+        const midRes = await executePass(currentBudget, 0, 90, 97, midDpi, true);
+        if (midRes.bytes.byteLength <= targetBytes && midRes.bytes.byteLength > result.bytes.byteLength) {
+          result = midRes;
+        }
+      }
+    }
 
     // STRICT <= targetBytes GUARANTEE:
     // If Pass 1 ever overshoots targetBytes (even by 1 byte!), automatically run a calibrated tightening pass!
     for (let retry = 1; retry <= 2 && result.bytes.byteLength > targetBytes; retry++) {
-      const overshootRatio = (targetBytes * 0.92) / result.bytes.byteLength;
+      const overshootRatio = (targetBytes * 0.93) / result.bytes.byteLength;
       currentBudget = Math.max(
         rasterPageCount * 5 * 1024,
         Math.floor(currentBudget * overshootRatio)
