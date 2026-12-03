@@ -213,6 +213,10 @@ interface LocalBackgroundModel {
 
 /**
  * Fast 16×22 block-grid local paper illumination estimator & page content classifier.
+ * Detects:
+ *  - `rich_color`: stamp papers, colored banners, certificates with watermarks, or pages containing photos (NEVER 1-bit MRC'd!)
+ *  - `monochrome_text`: clean B&W text/table pages (pure 1-bit FlateDecode laser text!)
+ *  - `scanned_statement`: bank statements / certificates with small colored logos or blue/red seals (2-Layer MRC!)
  */
 function analyzeCanvasIllumination(
   d: Uint8ClampedArray,
@@ -222,6 +226,7 @@ function analyzeCanvasIllumination(
   let sampled = 0;
   let colorfulPixels = 0;
   let darkInkPixels = 0;
+  let midtoneGrayPixels = 0;
 
   for (let y = 0; y < height; y += 4) {
     const rowOff = y * width * 4;
@@ -233,33 +238,26 @@ function analyzeCanvasIllumination(
       const maxC = r > g ? (r > b ? r : b) : g > b ? g : b;
       const minC = r < g ? (r < b ? r : b) : g < b ? g : b;
       const chroma = maxC - minC;
+      const lum = (r * 77 + g * 150 + b * 29) >> 8;
       sampled++;
-      if (chroma > 36 && maxC > 55) colorfulPixels++;
+      if (chroma > 32 && maxC > 50) colorfulPixels++;
       if (maxC < 150) darkInkPixels++;
+      // Continuous-tone mid-grey (watermarks like TIN emblem, or B&W/color portrait photos)
+      if (lum >= 65 && lum <= 172 && chroma <= 32) midtoneGrayPixels++;
     }
   }
 
   const colorRatio = colorfulPixels / Math.max(1, sampled);
   const inkRatio = darkInkPixels / Math.max(1, sampled);
-
-  let kind: PageContentKind;
-  let complexityWeight: number;
-  if (colorRatio > 0.08) {
-    kind = "rich_color";
-    complexityWeight = 1.45;
-  } else if (colorRatio < 0.004 && inkRatio < 0.18) {
-    kind = "monochrome_text";
-    complexityWeight = 0.65;
-  } else {
-    kind = "scanned_statement";
-    complexityWeight = 0.95;
-  }
+  const midtoneGrayRatio = midtoneGrayPixels / Math.max(1, sampled);
 
   const gridX = 16;
   const gridY = 22;
   const bgGrid = new Float32Array(gridX * gridY);
   const cellW = width / gridX;
   const cellH = height / gridY;
+
+  let photoLikeCells = 0;
 
   for (let gy = 0; gy < gridY; gy++) {
     const y0 = Math.floor(gy * cellH);
@@ -270,6 +268,9 @@ function analyzeCanvasIllumination(
 
       let sumBright = 0;
       let cntBright = 0;
+      let cellSampled = 0;
+      let cellNonWhite = 0;
+      let cellMidtone = 0;
       let maxLum = 185;
 
       for (let y = y0; y < y1; y += 4) {
@@ -277,16 +278,39 @@ function analyzeCanvasIllumination(
         for (let x = x0; x < x1; x += 4) {
           const idx = rOff + x * 4;
           const lum = (d[idx] * 77 + d[idx + 1] * 150 + d[idx + 2] * 29) >> 8;
+          cellSampled++;
           if (lum > maxLum) maxLum = lum;
           if (lum >= 165) {
             sumBright += lum;
             cntBright++;
+          } else {
+            cellNonWhite++;
+            if (lum >= 45 && lum <= 165) cellMidtone++;
           }
         }
+      }
+      // Detect localized continuous-tone photo/emblem blocks (e.g. passport photo on Trade License / PRL)
+      if (cellSampled > 8 && cellNonWhite / cellSampled > 0.58 && cellMidtone / cellSampled > 0.25) {
+        photoLikeCells++;
       }
       const est = cntBright > 4 ? sumBright / cntBright : maxLum;
       bgGrid[gy * gridX + gx] = Math.max(185, Math.min(255, est));
     }
+  }
+
+  let kind: PageContentKind;
+  let complexityWeight: number;
+  if (colorRatio > 0.032 || midtoneGrayRatio > 0.055 || photoLikeCells >= 3) {
+    // Rich color page, passport photo page, or heavy watermark certificate -> ALWAYS preserve continuous-tone color JPEG with generous budget!
+    kind = "rich_color";
+    complexityWeight = 2.15;
+  } else if (colorRatio < 0.004 && inkRatio < 0.16) {
+    kind = "monochrome_text";
+    complexityWeight = 0.62;
+  } else {
+    // Scanned bank statement (give denser multi-row statements slightly higher weight than sparse pages)
+    kind = "scanned_statement";
+    complexityWeight = inkRatio > 0.08 ? 1.15 : 0.85;
   }
 
   return { gridX, gridY, cellW, cellH, bgGrid, kind, complexityWeight, colorRatio, inkRatio };
@@ -405,9 +429,9 @@ async function buildMrcLayers(
   maskPacked.fill(0xff); // 1 = white/transparent, 0 = dark ink painted
 
   const isPureMono = model.kind === "monochrome_text";
-  const textChromaLimit = model.kind === "rich_color" ? 24 : 34;
-  // Adaptive Sauvola-style ratio: captures thin 7pt strokes cleanly without grabbing grey paper shadows
-  const inkRatioThresh = model.kind === "rich_color" ? 0.68 : 0.76;
+  const textChromaLimit = 34;
+  // Adaptive Sauvola-style ratio: 0.80 cleanly captures even faint light-grey 6pt bank statement digits without grabbing grey scanner shadows
+  const inkRatioThresh = 0.80;
 
   // Prepare cleaned background pixel buffer (only needed if page has color stamps/logos/borders)
   let bgCanvas: HTMLCanvasElement | null = null;
@@ -875,12 +899,11 @@ async function runHybridMrcAndBudgetSolver(
       const pageAllowance = baseAllowance * model.complexityWeight;
 
       // PATH 2: 2-Layer PDF MRC (Laser-sharp 1-bit FlateDecode text mask + smooth color background)
-      const tryMrc =
-        useMrcForScanned &&
-        (model.kind !== "rich_color" || tightnessLevel >= 1 || pageAllowance < 42 * 1024);
+      // NEVER apply 1-bit MRC to rich_color / photo / watermark pages so photos, stamps, and watermarks stay 100% natural!
+      const tryMrc = useMrcForScanned && model.kind !== "rich_color";
 
       if (tryMrc) {
-        const mrc = await buildMrcLayers(rendered.canvas, model, bgScale, bgQuality);
+        let mrc = await buildMrcLayers(rendered.canvas, model, bgScale, bgQuality);
         const maskStream = outDoc.context.flateStream(mrc.maskPacked, {
           Type: PDFName.of("XObject"),
           Subtype: PDFName.of("Image"),
@@ -893,10 +916,20 @@ async function runHybridMrcAndBudgetSolver(
         });
 
         const maskBytesLen = maskStream.getContentsSize();
-        const mrcTotalBytes = maskBytesLen + (mrc.bgJpegBytes ? mrc.bgJpegBytes.byteLength : 0);
+        let mrcTotalBytes = maskBytesLen + (mrc.bgJpegBytes ? mrc.bgJpegBytes.byteLength : 0);
 
-        // Safety check: if MRC fits nicely (or is smaller than a JPEG), commit MRC!
-        if (mrcTotalBytes <= pageAllowance * 1.25 || mrc.isPureMono) {
+        // If a dense bank statement's background layer pushed it slightly over allowance,
+        // tighten ONLY the background JPEG instead of falling back to blurry low-DPI JPEG!
+        if (!mrc.isPureMono && mrcTotalBytes > pageAllowance * 1.15 && mrc.bgJpegBytes && mrc.bgJpegBytes.byteLength > 8 * 1024) {
+          const tighterMrc = await buildMrcLayers(rendered.canvas, model, Math.max(0.28, bgScale * 0.72), 0.36);
+          if (tighterMrc.bgJpegBytes && tighterMrc.bgJpegBytes.byteLength < mrc.bgJpegBytes.byteLength) {
+            mrc = { ...mrc, bgJpegBytes: tighterMrc.bgJpegBytes };
+            mrcTotalBytes = maskBytesLen + tighterMrc.bgJpegBytes.byteLength;
+          }
+        }
+
+        // Always commit MRC on monochrome_text & scanned_statement (up to 1.85x allowance) so dense bank statements NEVER turn into blurry 60-DPI JPEG!
+        if (mrcTotalBytes <= pageAllowance * 1.85 || mrc.isPureMono) {
           const outPage = outDoc.addPage([rendered.widthPt, rendered.heightPt]);
 
           // Layer 1: Color background (stamps, logos, seals, signatures)
@@ -938,21 +971,27 @@ async function runHybridMrcAndBudgetSolver(
         }
       }
 
-      // PATH 3: Shadow-Cleaned Adaptive High-DPI JPEG with Strict Per-Page Budget Micro-Solver
-      if (enhanceDocumentClarity) {
+      // PATH 3: Rich Color / Photo / Watermark Pages & Non-MRC Mode
+      // Keep rich_color pages crisp at high quality (0.68–0.82) — never crush color stamps or photos!
+      if (enhanceDocumentClarity && model.kind !== "rich_color") {
         cleanCanvasShadowsInPlace(rendered.ctx, rendered.canvas.width, rendered.canvas.height, model);
       }
 
       let pageQ =
-        model.kind === "rich_color" && tightnessLevel === 0
-          ? Math.min(0.82, chosenQuality + 0.06)
+        model.kind === "rich_color"
+          ? tightnessLevel === 0
+            ? 0.76
+            : tightnessLevel === 1
+              ? 0.60
+              : 0.45
           : chosenQuality;
 
       let jpgBytes = await canvasToJpegBytes(rendered.canvas, pageQ);
 
-      // Strict per-page micro-solver: binary search Q down to 0.14 if page exceeds allowance
-      if (jpgBytes && jpgBytes.byteLength > pageAllowance * 1.05) {
-        let lo = 0.14;
+      // Strict per-page micro-solver: protect rich_color quality floor so stamps, photos, and colored docs stay sharp!
+      const minPageQ = model.kind === "rich_color" ? (tightnessLevel === 0 ? 0.46 : 0.30) : 0.16;
+      if (jpgBytes && jpgBytes.byteLength > pageAllowance * 1.08) {
+        let lo = minPageQ;
         let hi = pageQ;
         let bestUnder: Uint8Array | null = null;
         let bestQ = lo;
@@ -979,9 +1018,10 @@ async function runHybridMrcAndBudgetSolver(
         }
       }
 
-      // If even Q=0.14 exceeds allowance on a super-heavy page, gracefully downscale THAT page alone
-      if (jpgBytes && jpgBytes.byteLength > pageAllowance * 1.15) {
-        const downScale = Math.max(0.55, Math.sqrt(pageAllowance / jpgBytes.byteLength) * 0.94);
+      // Only gently downscale an extreme outlier page (never drop below 0.78x on rich_color so small table text stays readable)
+      const minScale = model.kind === "rich_color" ? 0.78 : 0.65;
+      if (jpgBytes && jpgBytes.byteLength > pageAllowance * 1.25) {
+        const downScale = Math.max(minScale, Math.sqrt(pageAllowance / jpgBytes.byteLength) * 0.94);
         const smCanvas = document.createElement("canvas");
         smCanvas.width = Math.max(64, Math.round(rendered.canvas.width * downScale));
         smCanvas.height = Math.max(64, Math.round(rendered.canvas.height * downScale));
@@ -991,7 +1031,7 @@ async function runHybridMrcAndBudgetSolver(
         sctx.imageSmoothingEnabled = true;
         sctx.imageSmoothingQuality = "high";
         sctx.drawImage(rendered.canvas, 0, 0, smCanvas.width, smCanvas.height);
-        const smaller = await canvasToJpegBytes(smCanvas, Math.max(0.22, pageQ));
+        const smaller = await canvasToJpegBytes(smCanvas, Math.max(minPageQ, pageQ));
         if (smaller && smaller.byteLength < jpgBytes.byteLength) {
           jpgBytes = smaller;
         }
