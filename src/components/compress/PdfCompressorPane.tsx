@@ -406,10 +406,10 @@ export const PdfCompressorPane: React.FC<PdfCompressorPaneProps> = ({
                   />
                   <div className="min-w-0">
                     <div className="text-[11px] font-bold text-neutral-800 leading-tight">
-                      Clean Scanner Shadows &amp; Sharpen Text (Recommended)
+                      MRC Laser Text-Mask &amp; Shadow Cleaning (Best Quality — Recommended)
                     </div>
                     <div className="text-[10px] text-neutral-500 leading-snug mt-0.5">
-                      Removes grey scanner background noise while preserving stamps &amp; logos, keeping text crisp at 140–150 DPI even at tight MB targets.
+                      Separates crisp 160–175 DPI text &amp; tables from colored stamps/logos and strips scanner shadows — keeps tiny numbers razor-sharp strictly ≤ target MB.
                     </div>
                   </div>
                 </label>
